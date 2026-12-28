@@ -1,0 +1,92 @@
+name: Audit and Build Moalem Soft V2
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "moalem-soft-v2-purchase-entry-fixed.zip"
+      - ".github/workflows/audit-and-build.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  audit-and-build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify ZIP structure and integrity
+        shell: pwsh
+        run: |
+          $zip = Join-Path $PWD "moalem-soft-v2-purchase-entry-fixed.zip"
+          if (!(Test-Path $zip)) { throw "لم يتم العثور على ملف المصدر الجديد" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entries = $archive.Entries
+            if ($entries.Count -eq 0) { throw "الملف المضغوط فارغ" }
+            if ($entries.Count -gt 5000) { throw "عدد عناصر ZIP يتجاوز الحد" }
+            $names = @{}
+            $total = 0L
+            foreach ($entry in $entries) {
+              $name = $entry.FullName.Replace('\','/')
+              if ($name.StartsWith('/') -or $name -match '^[A-Za-z]:' -or $name.Split('/') -contains '..') {
+                throw "مسار غير آمن داخل ZIP: $name"
+              }
+              $key = $name.ToLowerInvariant()
+              if ($names.ContainsKey($key)) { throw "اسم مكرر أو متعارض: $name" }
+              $names[$key] = $true
+              $total += $entry.Length
+              if ($entry.Length -gt 100MB) { throw "ملف داخلي أكبر من 100MB: $name" }
+              Write-Host ("{0} | {1} bytes" -f $name,$entry.Length)
+            }
+            if ($total -gt 500MB) { throw "الحجم بعد فك الضغط تجاوز 500MB" }
+            Write-Host "عدد العناصر: $($entries.Count) | الحجم بعد الفك: $total bytes"
+          }
+          finally { $archive.Dispose() }
+
+      - name: Extract to isolated workspace and verify project layout
+        shell: pwsh
+        run: |
+          $destination = Join-Path $env:RUNNER_TEMP "moalem-soft-audit-work"
+          if (Test-Path $destination) { Remove-Item $destination -Recurse -Force }
+          New-Item -ItemType Directory -Path $destination | Out-Null
+          Expand-Archive -LiteralPath (Join-Path $PWD "moalem-soft-v2-purchase-entry-fixed.zip") -DestinationPath $destination -Force
+          $projects = @(Get-ChildItem $destination -Filter "MoalemSoft.csproj" -Recurse -File)
+          $programs = @(Get-ChildItem $destination -Filter "Program.cs" -Recurse -File)
+          if ($projects.Count -ne 1) { throw "عدد ملفات csproj غير صحيح: $($projects.Count)" }
+          if ($programs.Count -ne 1) { throw "عدد ملفات Program.cs غير صحيح: $($programs.Count)" }
+          if ($projects[0].Directory.FullName -ne $programs[0].Directory.FullName) { throw "ملفا المشروع والمصدر ليسا في المجلد نفسه" }
+          "PROJECT_DIR=$($projects[0].Directory.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Get-ChildItem $destination -Recurse | Select-Object FullName,Length | Format-Table -AutoSize
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore dependencies
+        shell: pwsh
+        run: dotnet restore "$env:PROJECT_DIR\MoalemSoft.csproj"
+
+      - name: Build Windows application
+        shell: pwsh
+        run: |
+          dotnet publish "$env:PROJECT_DIR\MoalemSoft.csproj" `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o "$env:GITHUB_WORKSPACE\publish"
+          if ($LASTEXITCODE -ne 0) { throw "فشل بناء البرنامج" }
+          if (!(Test-Path "$env:GITHUB_WORKSPACE\publish\MoalemSoft.exe")) { throw "لم يتم إنشاء MoalemSoft.exe" }
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoalemSoft-V2-Purchase-Fix-Windows
+          path: publish/
+          if-no-files-found: error
+          retention-days: 14
